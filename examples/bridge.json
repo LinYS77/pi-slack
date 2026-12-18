@@ -1,0 +1,17 @@
+{
+  "project": "/example/project",
+  "dir": "/example/private/handoff",
+  "target": {
+    "team": "TEXAMPLE",
+    "channel": "CEXAMPLE",
+    "owner": "UOWNER",
+    "user": "UASSISTANT",
+    "app": "AASSISTANT",
+    "relay": "ARELAY"
+  },
+  "peer": {
+    "user": "UPEER",
+    "bot": "BPEER",
+    "app": "APEER"
+  }
+}

@@ -1,0 +1,23 @@
+# Real bindings, secrets and histories belong outside this checkout.
+.env*
+.pi/
+.private/
+config/
+state/
+session-*/
+*.json
+!examples/bridge.json
+*.jsonl
+*.pem
+*.key
+journal
+lock
+*.lock
+*.log
+
+# Disposable test state, local dependencies and release artifacts.
+.pi-slack-test-*/
+node_modules/
+*.zip
+*.tar*
+*.sha256
