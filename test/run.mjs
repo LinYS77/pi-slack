@@ -1,6 +1,7 @@
 // One isolation boundary for every test mode. No fallback to the host network or HOME.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statfsSync } from 'node:fs';
+import { lstatSync, mkdtempSync, statfsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pkg } from '../src/rpc.mjs';
 
@@ -29,5 +30,9 @@ try {
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
 } finally {
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
+  if (scratch) {
+    // A recursive rmSync returned success with a partial fixture still present on NFS.
+    await rm(scratch, { recursive: true, maxRetries: 4 });
+    if (lstatSync(scratch, { throwIfNoEntry: false })) throw Error('test state was not removed');
+  }
 }
