@@ -1,4 +1,4 @@
-// Fixed transport probe. No execution core, model or project tools.
+// Fixed peer protocol. Only direct owner messages can enter the optional text chat.
 import { randomBytes } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { hash, journal } from './journal.mjs';
@@ -37,7 +37,16 @@ function nativeBlocks({ blocks, text }, recipient) {
     (`<@${recipient}>` + rest.map(x => x.text).join('')).trim() === text.trim();
 }
 
-export function route({ target, peer }, p, reject = () => {}) {
+const sensitive = text => /\b(?:xox[baprs]-|xapp-|sk-|gh[pousr]_|github_pat_)[\w-]{8,}|-----BEGIN [^-]*PRIVATE KEY|\bBearer\s+\S+/i.test(text);
+
+function plainReply(result) {
+  if (result.status !== 'done') return 'Pi 未能完成本次回答。请检查本地状态，不会自动重发。';
+  if (sensitive(result.answer)) return 'Pi 已拦截疑似含密钥的回答。';
+  const text = result.answer.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  return text.length <= 3900 ? text : text.slice(0, 3860) + '\n…（回答过长，已截断）';
+}
+
+export function route({ target, peer, chat }, p, reject = () => {}) {
   const e = p?.event, { team, channel, user, app, owner } = target;
   if (p?.type !== 'event_callback' || typeof p.event_id !== 'string' || !/^Ev[A-Za-z0-9]{1,80}$/.test(p.event_id) ||
       e?.type !== 'app_mention') return reject('event');
@@ -51,16 +60,21 @@ export function route({ target, peer }, p, reject = () => {}) {
   if (![e.team, e.team_id, e.user_team, e.source_team, e.user_profile?.team, b?.team_id].every(x => matches(x, team)))
     return reject('team_conflict');
   if (e.app_id === target.relay || b?.app_id === target.relay) return reject('relay');
-  if (typeof e.text !== 'string' || e.text.length > 150 || e.files?.length || e.attachments?.length) return reject('content');
+  const direct = e.user === owner && [e.subtype, e.bot_id, b, e.app_id].every(v => v === undefined);
+  if (typeof e.text !== 'string' || e.text.length > (direct && chat ? 4000 : 150) || e.files?.length || e.attachments?.length)
+    return reject('content');
   const text = e.text.trim(), prefix = `<@${user}> `;
   if (!text.startsWith(prefix)) return reject('mention');
   if (!nativeBlocks(e, user)) return reject('blocks');
   const cmd = text.slice(prefix.length).trim();
   const base = { event: p.event_id, ts: e.ts, thread: e.thread_ts ?? e.ts };
-  if (e.user === owner && [e.subtype, e.bot_id, b, e.app_id].every(v => v === undefined)) {
+  if (direct) {
     const m = /^(ping|status)(?: ([A-Za-z0-9][A-Za-z0-9-]{0,39}))?$/.exec(cmd);
     if (m && !(m[1] === 'ping' && m[2])) return { ...base, actor: 'owner', kind: m[1], query: m[2] };
-    return reject('command');
+    if (!chat || !cmd || /^(?:ping|status|核验|确认)(?:\s|$)/i.test(cmd) || /<[@!#]/.test(cmd)) return reject('command');
+    const prompt = cmd.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+    if (sensitive(prompt)) return reject('content');
+    return { ...base, actor: 'owner', kind: 'chat', prompt };
   }
   // api_app_id identifies the recipient, not the sender. Names are never authority.
   if (e.user !== peer.user) return reject('sender');
@@ -91,6 +105,7 @@ function delivered(data, body, job, piBot, target, recipient) {
 // One independent log. Serialize decisions, never HTTP waits.
 export async function openHandoff(config, fresh = false) {
   const { dir, project, clock = Date.now, report = () => {}, onFault = () => {} } = config;
+  const chat = !!config.chat, threads = new Set();
   const target = identity(config.target, { team: 'T', channel: 'CG', owner: 'UW', user: 'UW', app: 'A', relay: 'A' });
   const peer = identity(config.peer, { user: 'UW', bot: 'B', app: 'A' });
   if (new Set([target.owner, target.user, peer.user]).size !== 3 ||
@@ -102,7 +117,7 @@ export async function openHandoff(config, fresh = false) {
   function status(id) {
     const job = jobs.get(id);
     if (!job) return;
-    const { proof, reply, ...view } = job;
+    const { proof, reply, prompt, ...view } = job;
     return { ...view, confirmed: job.delivery === 'posted' && !!job.echo && job.echo > job.posted };
   }
   function apply([op, row]) {
@@ -113,11 +128,13 @@ export async function openHandoff(config, fresh = false) {
     if (op === 'take') {
       jobs.set(id, { ...row, delivery: 'pending', attempts: 0 });
       if (row.actor === 'peer') slots.add(row.thread + row.kind);
+      if (row.kind === 'chat') threads.add(row.thread);
       pending.add(id);
       return;
     }
     const job = jobs.get(id);
-    if (op === 'echo') Object.assign(job, { echo: ts, echoEvent: event });
+    if (op === 'answer') { job.reply = row.reply; delete job.prompt; }
+    else if (op === 'echo') Object.assign(job, { echo: ts, echoEvent: event });
     else if (op === 'post') {
       // A crash from here on may have left a real Slack message. Never blindly resend.
       Object.assign(job, { delivery: 'unknown', proof: row.proof, echo: undefined, attempted: row.at });
@@ -146,8 +163,8 @@ export async function openHandoff(config, fresh = false) {
     if (op !== 'skip' && op !== 'refuse') report({ phase: op, ...status(row.id) });
   }
   function ownerReply({ kind, query }) {
-    if (kind === 'ping') return 'pong · Pi · 无模型';
-    if (!query) return `Pi · 仅交接核验 · 待发送 ${pending.size}`;
+    if (kind === 'ping') return chat ? 'pong · Pi · 本次未调用模型' : 'pong · Pi · 无模型';
+    if (!query) return `Pi · ${chat ? `${config.chat.model} 对话已启用` : '仅交接核验'} · 待发送 ${pending.size}`;
     const j = status(query);
     if (!j) return '未找到核验记录';
     if (j.delivery === 'refused') return `${query} · 未接手：本串该模式已使用`;
@@ -162,7 +179,7 @@ export async function openHandoff(config, fresh = false) {
       report({ phase: 'rejected', reason, hasUser: !!e?.user, hasBot: !!e?.bot_id,
         hasApp: !!e?.app_id, hasProfileApp: !!e?.bot_profile?.app_id, hasBlocks: !!e?.blocks });
     }
-    const req = route({ target, peer }, payload, reject);
+    const req = route({ target, peer, chat }, payload, reject);
     if (!req) return 'ignored';
     return serial(async () => {
       const { event, ts, kind, thread } = req;
@@ -186,7 +203,7 @@ export async function openHandoff(config, fresh = false) {
         }
         const at = clock();
         await save('take', { ...req, id, at, due: at + delayMs(kind),
-          reply: req.actor === 'owner' ? ownerReply(req) : undefined });
+          ...(kind === 'chat' ? { create: !threads.has(thread) } : req.actor === 'owner' ? { reply: ownerReply(req) } : {}) });
         return 'taken';
       }
       await save('skip', { event, ts }); // a refused receipt must never become valid on redelivery
@@ -195,11 +212,27 @@ export async function openHandoff(config, fresh = false) {
       return 'refused';
     });
   }
+  // Single model worker. Never wait on Pi inside the admission or HTTP queues.
+  // Both IDs and create are stable across a crash between RPC settlement and answer persistence.
+  async function answerOne(core) {
+    const j = [...pending].map(id => jobs.get(id)).find(job => job.prompt);
+    if (!j || closing) return false;
+    const id = 'm' + j.ts.replace('.', ''), session = 's' + j.thread.replace('.', '');
+    await core.submit({ id, session, create: j.create, text: j.prompt });
+    const result = await core.wait(id);
+    if (!result || result.status === 'unknown') throw Error('uncertain model state');
+    if (result.status === 'queued') return false; // shutting down, resume on next open
+    await serial(() => save('answer', { id: j.id, reply: plainReply(result) }));
+    return true;
+  }
   async function send(post, piBot) {
     const ticket = await serial(async () => {
       const now = clock();
       if (now < nextPost || closing) return;
-      const id = [...pending].find(key => jobs.get(key).due <= now);
+      const id = [...pending].find(key => {
+        const job = jobs.get(key);
+        return job.due <= now && (job.kind !== 'chat' || (chat && job.reply));
+      });
       if (!id) return;
       const j = jobs.get(id), mention = j.actor === 'peer';
       const code = mention ? randomBytes(16).toString('hex') : undefined;
@@ -224,7 +257,7 @@ export async function openHandoff(config, fresh = false) {
     });
     return true;
   }
-  return { target, peer, receive, status, all: () => Array.from(jobs.keys(), status),
+  return { target, peer, receive, status, answerOne, all: () => Array.from(jobs.keys(), status),
     sendOne(post, piBot) {
       if (closing || fault) return Promise.reject(Error('handoff unavailable'));
       return busy ??= send(post, piBot).finally(() => { busy = undefined; });

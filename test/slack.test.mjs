@@ -10,7 +10,7 @@ import { pkg } from '../src/rpc.mjs';
 import example from '../examples/bridge.json' with { type: 'json' };
 import { openHandoff } from '../src/handoff.mjs';
 import { runBridge } from '../src/bridge.mjs';
-import { intercept } from './lab.mjs';
+import { intercept, lab as provider } from './lab.mjs';
 
 // Only the test server uses ws (from Pi). Real Node fetch/WebSocket clients, private loopback.
 const { WebSocketServer } = createRequire(pkg + '/package.json')('ws');
@@ -57,7 +57,7 @@ async function lab(t, options = {}) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const host = `127.0.0.1:${server.address().port}`;
-  const cfg = { dir, project: '/lab', target, peer, report: e => events.push(e) };
+  const cfg = { dir, project: '/lab', target, peer, chat: options.chat, report: e => events.push(e) };
   const io = { retryMs: 25, pollMs: 10, idleMs: options.idleMs ?? 5000,
     fetch(url, init) {
       assert.match(url, /^https:\/\/slack\.com\/api\/(auth\.test|apps\.connections\.open|chat\.postMessage)$/);
@@ -86,6 +86,63 @@ async function lab(t, options = {}) {
     send: data => sockets.at(-1).send(JSON.stringify(data)),
     ready: n => until(() => events.filter(e => e.phase === 'online').length >= n) };
 }
+
+test('owner chat: controls, bots, relay, secrets and handoff codes never go to the model', async t => {
+  const model = await provider(t);
+  await model.core.close();
+  const l = await lab(t, { chat: model.params });
+  l.start(); await l.ready(1);
+  const cases = [
+    ['question', {}], ['question', { ...owner, user: 'UOTHER' }], ['question', { ...owner, app_id: target.relay }],
+    ['question', { ...owner, bot_id: 'BOTHER' }], ['核验 ABC 即时', owner], ['确认 ABC ' + 'a'.repeat(32), owner],
+    ['token xoxb-test-only-value', owner], ['hello <!channel>', owner], ['question', { ...owner, files: [{}] }],
+  ];
+  for (const [i, [text, patch]] of cases.entries()) l.send(packet('deny' + i, text, patch, 'EvDeny' + i));
+  l.send(packet('check', 'status', owner));
+  await until(() => l.acks.length === cases.length + 1 && l.posts.length === 1);
+  assert.equal(l.events.filter(e => e.phase === 'rejected').length, cases.length);
+  assert.equal(model.calls.length, 0);
+  assert.match(l.posts[0].text, /对话已启用/);
+  assert(!JSON.stringify(l.events).includes('test-only-value'));
+});
+
+test('owner chat: ACK before real Pi finishes, safe final reply, no duplicate or cross-thread context after restart', async t => {
+  const model = await provider(t);
+  await model.core.close();
+  const l = await lab(t, { chat: model.params });
+  const gate = Promise.withResolvers();
+  const prompt = '仅测试问题 ' + '字'.repeat(160);
+  model.plan.push({ text: '第一答', hold: () => gate.promise }, { text: '安全回答 <@UPEER> & <!here>' });
+  l.start(); await l.ready(1);
+  try {
+    l.send(packet('ask1', prompt, owner));
+    await until(() => l.acks.length === 1);
+    assert.equal(l.events.find(e => e.phase === 'ack_queued').decision, 'taken');
+    await until(() => model.calls.length === 1);
+    l.send(packet('ask2', '下一问', { ...owner, thread_ts: ts, ts: '1797600101.000001' }, 'EvChat2'));
+    await until(() => l.acks.length === 2);
+    assert.equal(model.calls.length, 1);
+    assert.equal(l.posts.length, 0);
+  } finally { gate.resolve(); }
+  await until(() => l.events.filter(e => e.phase === 'result').length === 2);
+  assert.equal(l.posts[0].text, '第一答');
+  assert.equal(model.calls[0].tools, undefined);
+  assert(JSON.stringify(model.calls[1].messages).includes(prompt));
+  assert.equal(l.posts[1].text, '安全回答 &lt;@UPEER&gt; &amp; &lt;!here&gt;');
+  assert.equal(l.posts[1].mrkdwn, false);
+  assert.equal(l.posts[1].thread_ts, ts);
+  await l.stop(); l.start(); await l.ready(2);
+  l.send(packet('retry', prompt, owner));
+  l.send(packet('more', '接下来呢', { ...owner, thread_ts: ts, ts: '1797600101.000002' }, 'EvChat3'));
+  l.send(packet('other', '另一个问题', { ...owner, ts: '1797600101.000003' }, 'EvChat4'));
+  await until(() => l.events.filter(e => e.phase === 'result').length === 4);
+  assert.equal(model.calls.length, 4);
+  assert(JSON.stringify(model.calls[2].messages).includes('安全回答'));
+  assert(!JSON.stringify(model.calls[3].messages).includes(prompt));
+  assert.equal(l.posts[3].thread_ts, '1797600101.000003');
+  assert.equal(l.acks.length, 5);
+  assert(!JSON.stringify(l.events).includes(prompt) && !JSON.stringify(l.events).includes('安全回答'));
+});
 
 test('real Bridge SIGKILL at acceptance, post intent, HTTP side effect and recorded response', async t => {
   for (const stage of ['take','post','wire','result']) {
@@ -277,6 +334,26 @@ test('HTTP 429 honors Retry-After, 5xx and redirects never replay or forward a b
   await until(() => l.events.filter(e => e.phase === 'result').length === 4);
   assert.deepEqual(l.events.filter(e => e.phase === 'result').map(e => e.delivery), ['pending','posted','unknown','unknown']);
   assert(!l.methods.includes('forbidden'));
+});
+
+test('Flash CLI requires explicit separate initialization, a valid binding and a key; ordinary init stays model-free', async () => {
+  assert.equal(process.cwd(), '/source');
+  const base = await mkdtemp('/lab/flash-cli-'), config = base + '/bridge.json';
+  const binding = { ...example, project: '/lab', dir: base + '/state' };
+  const write = obj => writeFile(config, JSON.stringify(obj), { mode: 0o600 });
+  const cmd = (mode, key = 'dummy-not-a-real-key') => spawnSync(process.execPath,
+    ['src/bridge.mjs', mode, config], { encoding: 'utf8', env: { ...process.env, DEEPSEEK_API_KEY: key }, timeout: 3000 });
+  await write(binding);
+  assert.equal(cmd('init-flash').status, 1);
+  assert.equal(cmd('init', '').status, 0);
+  assert.equal(cmd('init-flash', '').status, 1);
+  await write({ ...binding, project: '/tmp' });
+  assert.equal(cmd('init-flash').status, 1);
+  await write(binding);
+  assert.equal(cmd('init-flash').status, 0);
+  assert.equal(cmd('init-flash').status, 1);
+  assert(!(await readFile(binding.dir + '/flash/journal', 'utf8')).includes('dummy-not-a-real-key'));
+  assert.deepEqual(JSON.parse(cmd('status', '').stdout), []);
 });
 
 test('manual CLI binds operator identity and project, never cwd or source layout; only live reads private tokens', async () => {

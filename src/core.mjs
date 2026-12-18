@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { pkg } from './rpc.mjs';
+import { pkg, flashModel } from './rpc.mjs';
 import { hash, journal } from './journal.mjs';
 import { execute } from './attempt.mjs';
 
@@ -19,7 +19,13 @@ function content({ id, text, images = [] }) {
 }
 
 // Configuration is operator-owned, immutable for this state root, never input.
-async function profile({ model, agentDir, adapter }) {
+async function profile({ model, agentDir, adapter, flashKey }) {
+  if (flashKey !== undefined) {
+    if (model !== flashModel || agentDir !== undefined || adapter !== undefined ||
+        typeof flashKey !== 'string' || !flashKey.trim()) throw Error('invalid Flash profile');
+    return digest(['builtin-flash/1', model]); // never hash or journal a credential
+  }
+  if (!isAbsolute(agentDir)) throw Error('absolute agent directory required');
   const files = ['models.json', 'settings.json'].map(name => join(agentDir, name));
   if (adapter) files.push(adapter);
   const hashes = await Promise.all(files.map(async path => hash(await readFile(path))));
@@ -32,7 +38,7 @@ export const open = config => connect(config, false);
 
 async function connect(config, fresh) {
   const options = Object.freeze({ ...config });
-  if (![options.dir, options.agentDir, options.adapter ?? '/'].every(isAbsolute) || typeof options.model !== 'string')
+  if (![options.dir, options.adapter ?? '/'].every(isAbsolute) || typeof options.model !== 'string')
     throw Error('absolute paths and explicit provider/model required');
   if (JSON.parse(await readFile(join(pkg, 'package.json'))).version !== '1.10.0') throw Error('Pi 1.10.0 required');
   const signature = await profile(options);

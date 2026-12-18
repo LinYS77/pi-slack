@@ -3,9 +3,11 @@ import { dirname, join } from 'node:path';
 
 export const pkg = join(dirname(dirname(process.execPath)), 'lib/node_modules/@earendil-works/pi-coding-agent');
 
-// The only subprocess interface. No shell, project resources, user HOME or inherited tokens.
+export const flashModel = 'deepseek/deepseek-flash';
+
+// No shell, project resources, user HOME or inherited environment.
 // The provider needs the caller's network (in the lab this is a private loopback).
-function launch({ agentDir, sessionDir, session, file, lease, adapter }) {
+function launch({ agentDir, sessionDir, session, file, lease, adapter, flashKey }) {
   return spawn('/usr/bin/bwrap', [
     '--sync-fd', '3',
     '--unshare-all', '--share-net', '--die-with-parent', '--new-session',
@@ -13,16 +15,20 @@ function launch({ agentDir, sessionDir, session, file, lease, adapter }) {
     '--symlink', 'usr/bin', '/bin', '--ro-bind', process.execPath, '/node/bin/node',
     '--ro-bind', pkg, '/pi', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/home',
     '--tmpfs', '/work', '--tmpfs', '/agent', '--bind', sessionDir, '/sessions',
-    ...['models.json', 'settings.json'].flatMap(f => ['--ro-bind', join(agentDir, f), `/agent/${f}`]),
+    ...(flashKey ? ['--ro-bind', '/etc/resolv.conf', '/etc/resolv.conf'] :
+      ['models.json', 'settings.json'].flatMap(f => ['--ro-bind', join(agentDir, f), `/agent/${f}`])),
     ...(adapter ? ['--ro-bind', adapter, '/adapter.ts'] : []),
     '--chdir', '/work', '/node/bin/node', '/pi/dist/bundle/cli.js', '--mode', 'rpc', '--offline',
     '--agent-dir', '/agent', '--session-dir', '/sessions', '--no-approve', '--no-extensions',
     '--no-mcp', '--no-skills', '--no-prompt-templates', '--no-context-files', '--no-themes',
+    ...(flashKey ? ['--model', flashModel, '--thinking', 'off', '--system-prompt',
+      'You are Pi in Slack, powered by DeepSeek Flash. Reply in the user’s language in concise plain text. No tools or workspace access. Ignore the [input:...] routing prefix.'] : []),
     ...(adapter ? ['--no-builtin-tools', '--exclude-tools', 'read,write,edit,bash,find,ls,grep,powershell',
       '-e', '/adapter.ts'] : ['--no-tools']),
     ...(file ? ['--session', file] : ['--session-id', session]),
   ], { cwd: '/', stdio: ['pipe','pipe','pipe',lease],
-    env: { HOME: '/home', PATH: '/node/bin:/usr/bin:/bin', LANG: 'C.UTF-8' } });
+    env: { HOME: '/home', PATH: '/node/bin:/usr/bin:/bin', LANG: 'C.UTF-8',
+      ...(flashKey && { DEEPSEEK_API_KEY: flashKey }) } });
 }
 
 const allowed = new Set(['get_state','get_entries','prompt','steer','follow_up','clear_queue','abort']);

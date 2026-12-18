@@ -1,13 +1,13 @@
 # Pi-Slack
 
-Pi-Slack 要让 Slack 成为 Pi 的一个工作入口，而不是远程操纵终端。**目前只能在 Slack 验证两个机器人能否在同一讨论串交接，不能从 Slack 调用模型。** 交接协议已在隔离网络中演练，尚未在真实工作区验收。
+Pi-Slack 让 Slack 成为 Pi 的一个工作入口，而不是远程操纵终端。默认只运行固定的机器人交接核验协议。显式启用 [DeepSeek Flash](docs/bridge.md#flash) 后，负责人可以在频道中点名 Pi 进行纯文本对话，每个讨论串使用独立的原生 Pi Session。
 
-两个可以单独验证的部分共用一份日志实现，**不共用状态目录，也没有相互调用**：
+两部分共用日志实现，分别持有自己的日志和写入锁：
 
 | 入口 | 已有能力 | 边界 |
 | --- | --- | --- |
-| [Bridge](docs/bridge.md) · `src/bridge.mjs` + `handoff.mjs` | Socket Mode 接收明确点名，核对身份，在原串用随机码验证即时及延迟交接 | 只接受固定指令；不读历史、文件，不执行普通聊天，不启动 Pi |
-| [执行核心](docs/core.md) · `src/core.mjs` | 按需启动原生 Pi RPC，恢复独立 Session，文本、图片、插话、追问、取消及结算 | 仅管理自己创建的历史；真实模型服务与凭据尚未验证，不接管本地 TUI |
+| [Bridge](docs/bridge.md) · `src/bridge.mjs` + `handoff.mjs` | Socket Mode 接收明确点名，核对身份，在原串用随机码验证即时及延迟交接 | 不读 Slack 历史或文件；仅 `--flash` 模式下将负责人普通文本交给 Pi |
+| [执行核心](docs/core.md) · `src/core.mjs` | 按需启动原生 Pi RPC，恢复独立 Session，文本、图片、插话、追问、取消及结算 | 只管理自己创建的历史，不接管本地 TUI；Slack 对话模式不开放工具或图片 |
 
 没有常驻进程池、服务安装、构建步骤或项目级 npm 依赖。没有完整的 Slack Session 界面、文件传输、通用工具授权或作业调度。不要把一次成功回码当成可自主执行工作的证明。
 

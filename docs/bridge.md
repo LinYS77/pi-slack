@@ -1,6 +1,6 @@
 # Bridge：验证一次双向交接
 
-Bridge 只使用 Node 24 内置模块和 `/usr/bin/flock`，不需要 Pi 或扩展。`init` 和 `status` 不读令牌、不联网；**`live` 会连接 Slack，并可能发送恢复出的待发消息**。没有工作区负责人授权时，只使用 README 中的隔离测试。
+默认核验模式只使用 Node 24 内置模块和 `/usr/bin/flock`，不需要 Pi 或扩展。`init` 和 `status` 不读令牌、不联网；**`live` 会连接 Slack，并可能发送恢复出的待发消息**。没有工作区负责人授权时，只使用 README 中的隔离测试。
 
 ## 1. 准备私有绑定
 
@@ -59,6 +59,24 @@ node src/bridge.mjs live "$CONFIG" "$TOKENS"
 ```
 
 看到 `online` 后用 `Ctrl-b d` 分离，`tmux attach -t pi-slack` 返回。Bridge 只调用 `auth.test`、`apps.connections.open`、`chat.postMessage`，不读取历史。掉线、刷新或 45 秒无帧/服务端 ping 时重连，退避上限 30 秒。身份异常或日志故障应停验。
+
+<a id="flash"></a>
+
+## 可选：负责人的 DeepSeek Flash 对话
+
+需要 README 中的 Pi 1.10.0、Linux 隔离环境和已授权的 `DEEPSEEK_API_KEY` 环境变量。先完成上面的 Bridge 初始化。已有实例须在空闲时停止并检查 `status`，**不要重复 `init`**。在启动进程的环境中安全提供密钥，不要把密钥写入命令、项目、Slack 或日志。
+
+```sh
+# 仅第一次创建独立模型历史；不连接 Slack，不调用模型
+node src/bridge.mjs init-flash "$CONFIG"
+# 代替原 live 命令，只运行一个接收器
+node src/bridge.mjs live "$CONFIG" "$TOKENS" --flash
+```
+
+- `@Pi status` 查看模式，`@Pi ping` 仍只测连接。负责人本人直接发送 `@Pi 请用一句话介绍自己`。在原串继续点名可追问，新串独立。每次都要真正点名；只支持单段纯文字（含点名最多 4000 个 UTF-16 单元），无附件、额外提及或复杂展示块。机器人、转发应用、核验及确认指令不会触发模型。
+- 提问和该串已接收的模型对话上下文将发往 DeepSeek 官方服务并产生 API 费用。不会读取其他 Slack 消息。检测部分常见密钥格式，但请勿发送敏感数据。回答仅以转义的纯文本发回原串，过长会标明截断。没有文件、工具、工作区或其他 Session 权限。
+- Bridge 在 `take` 落盘后 ACK，不等模型执行。独立工作循环按序调用 Pi，只有 `done` 使用答案；`answer` 记录待发文本，`posted` 才表示 Slack 返回匹配回执。`dir` 中的交接日志和 `dir/flash` 中的模型历史均包含明文，须一起保护、备份和恢复。控制台不输出对话正文。
+- 停止后不带 `--flash` 启动可回到仅核验模式；不会处理待发聊天。再次启用会恢复原队列。不要删除子目录或换一份模型历史来解除故障。
 
 ## 3. 逐条验收
 

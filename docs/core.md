@@ -1,10 +1,12 @@
 # 独立的 Pi 执行核心
 
-这是库接口，不是 Slack 指令。可运行的最小示例是 [test/demo.mjs](../test/demo.mjs)，通过 `node test/run.mjs --demo` 启动。模拟模型与临时配置见 [test/lab.mjs](../test/lab.mjs)。
+这是库接口，不是 Slack 指令。[Bridge 启用 Flash](bridge.md#flash) 时调用同一核心。可运行的最小示例是 [test/demo.mjs](../test/demo.mjs)，通过 `node test/run.mjs --demo` 启动。模拟模型与临时配置见 [test/lab.mjs](../test/lab.mjs)。
 
 ## 创建、调用与关闭
 
 `src/core.mjs` 导出 `initialize(config)` 和 `open(config)`。前者仅用于**明确创建新历史**，已有空目录也拒绝；后者只恢复。配置中 `dir` 是私有状态目录的绝对路径，父目录必须已存在；`agentDir` 是独立配置目录，提供 `models.json` 和 `settings.json`。模型 `model` 为 `provider/id`，必须与 Pi 实际启动结果一致。模型名、两份文件和可选的可信 `adapter` 内容绑定历史，不能由请求指定。
+
+内置 Flash 模式例外：`model` 固定 `deepseek/deepseek-flash`，传入 `flashKey`，禁止同时配置 `agentDir` 或 `adapter`。子进程使用 Pi 自带的官方端点、只读 DNS 配置和专用密钥环境变量；不继承 Slack 凭据或用户 Pi 配置。密钥不参与历史指纹，可轮换。
 
 ```js
 import { open } from './src/core.mjs';

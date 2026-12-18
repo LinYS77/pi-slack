@@ -1,10 +1,12 @@
-// Manual, single-process Socket Mode receiver. Only the explicit `live` CLI reads tokens.
+// Manual, single-process Socket Mode receiver. Only the explicit `live` CLI reads Slack tokens.
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { channel } from 'node:diagnostics_channel';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { openHandoff } from './handoff.mjs';
+import { flashModel } from './rpc.mjs';
+import { initialize, open as openCore } from './core.mjs';
 
 class Fatal extends Error {}
 const fatalAuth = new Set(['invalid_auth','not_authed','missing_scope','token_revoked','token_expired','account_inactive']);
@@ -129,14 +131,28 @@ export async function runBridge({ tokens, report = () => {}, signal, ...config }
       await pause(io.pollMs);
     }
   }
-  const workers = [listen(), output()];
+  let core;
+  if (config.chat) {
+    try { core = await openCore(config.chat); }
+    catch (e) { await store.close(); throw e; }
+  }
+  async function answers() {
+    while (!halted.aborted) {
+      if (piBot && await store.answerOne(core)) continue;
+      await pause(io.pollMs);
+    }
+  }
+  const workers = [listen(), output(), ...(core ? [answers()] : [])];
+  const closeCore = () => core?.close().catch(() => {});
+  halted.addEventListener('abort', closeCore, { once: true });
   try {
     await Promise.all(workers);
     if (stop.signal.aborted) throw stop.signal.reason;
   } finally {
     stop.abort();
+    halted.removeEventListener('abort', closeCore);
     await Promise.allSettled(workers);
-    await store.close();
+    try { await core?.close(); } finally { await store.close(); }
   }
 }
 
@@ -162,14 +178,25 @@ async function credentials(path, project) {
 }
 
 async function main(args) {
-  const [mode, file, secrets] = args;
-  if (!['init','status','live'].includes(mode) || args.length !== (mode === 'live' ? 3 : 2))
-    throw new Fatal('usage: node src/bridge.mjs init|status|live /absolute/bridge.json [/absolute/tokens.json]');
+  const [mode, file, secrets, flag] = args;
+  const flash = mode === 'init-flash' || (mode === 'live' && flag === '--flash');
+  if (!['init','init-flash','status','live'].includes(mode) || args.length !== (mode === 'live' ? (flash ? 4 : 3) : 2))
+    throw new Fatal('usage: node src/bridge.mjs init|init-flash|status|live /absolute/bridge.json [/absolute/tokens.json [--flash]]');
   const { project, dir, target, peer } = await privateJSON(file);
   const config = { project, dir, target, peer };
+  if (flash) {
+    const flashKey = process.env.DEEPSEEK_API_KEY;
+    if (!flashKey?.trim()) throw new Fatal('DEEPSEEK_API_KEY required');
+    config.chat = { dir: resolve(dir, 'flash'), model: flashModel, flashKey };
+  }
   if (mode !== 'live') {
     const store = await openHandoff(config, mode === 'init');
-    try { console.log(JSON.stringify(store.all(), null, 2)); } finally { await store.close(); }
+    try {
+      if (mode === 'init-flash') {
+        if (store.all().some(job => job.kind === 'chat')) throw new Fatal('existing chat history');
+        await (await initialize(config.chat)).close();
+      } else console.log(JSON.stringify(store.all(), null, 2));
+    } finally { await store.close(); }
     return;
   }
   const controller = new AbortController();
